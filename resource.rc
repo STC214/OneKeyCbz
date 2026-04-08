@@ -1,0 +1,24 @@
+1 ICON "01.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404B0"
+    BEGIN
+      VALUE "CompanyName", "OneKeyCbz"
+      VALUE "FileDescription", "一键CBZ"
+      VALUE "FileVersion", "1.0.0.0"
+      VALUE "InternalName", "OneKeyCbz"
+      VALUE "OriginalFilename", "OneKeyCbz.exe"
+      VALUE "ProductName", "OneKeyCbz"
+      VALUE "ProductVersion", "1.0.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0804, 1200
+  END
+END
