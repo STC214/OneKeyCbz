@@ -478,6 +478,10 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 		}
 		return 0
 	case WM_CLOSE:
+		if isRunning() {
+			messageBox(hwnd, "正在处理，请等待完成后再关闭。", windowText, MB_OK|MB_ICONINFORMATION)
+			return 0
+		}
 		saveCurrentWindowState(hwnd)
 		destroyWindow(hwnd)
 		return 0

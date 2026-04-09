@@ -18,6 +18,26 @@ type progressState struct {
 	Detail  string
 }
 
+type archiveFile struct {
+	sourcePath  string
+	archiveName string
+	info        os.FileInfo
+}
+
+type imageRenamePlan struct {
+	oldPath  string
+	tempPath string
+	newPath  string
+}
+
+type imageSource struct {
+	path string
+	dir  string
+	base string
+	ext  string
+	stem string
+}
+
 func processWorkspace(root string, progress func(progressState)) (string, error) {
 	if progress != nil {
 		progress(progressState{Phase: "prepare", Detail: "准备开始"})
@@ -178,53 +198,47 @@ func countRegularFiles(dir string) (int, error) {
 func archiveDirAsCBZ(dir string, progress func(done, total int, detail string)) error {
 	parent := filepath.Dir(dir)
 	base := filepath.Base(dir)
-	zipPath := filepath.Join(parent, base+".zip")
+	tmpZipPath := filepath.Join(parent, base+".zip.tmp")
 	cbzPath := filepath.Join(parent, base+".cbz")
 
-	_ = os.Remove(zipPath)
-	_ = os.Remove(cbzPath)
+	_ = os.Remove(tmpZipPath)
 
-	file, err := os.Create(zipPath)
+	plans, err := collectImageRenamePlans(dir)
 	if err != nil {
+		return err
+	}
+	if err := applyImageRenamePlans(plans, progress); err != nil {
+		return err
+	}
+
+	files, err := collectArchiveFiles(dir)
+	if err != nil {
+		rollbackImageRename(plans, len(plans), len(plans))
+		return err
+	}
+
+	file, err := os.Create(tmpZipPath)
+	if err != nil {
+		rollbackImageRename(plans, len(plans), len(plans))
 		return err
 	}
 	zw := zip.NewWriter(file)
 
-	totalFiles, err := countRegularFiles(dir)
-	if err != nil {
-		zw.Close()
-		file.Close()
-		return err
-	}
-
 	done := 0
-	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		rel, err := filepath.Rel(dir, path)
-		if err != nil {
-			return err
-		}
-		if err := addStoredFile(zw, path, rel, info); err != nil {
+	totalFiles := len(files)
+	for _, item := range files {
+		if err := addStoredFile(zw, item.sourcePath, item.archiveName, item.info); err != nil {
+			_ = zw.Close()
+			_ = file.Close()
+			_ = os.Remove(tmpZipPath)
+			rollbackImageRename(plans, len(plans), len(plans))
 			return err
 		}
 		done++
 		if progress != nil {
-			progress(done, totalFiles, rel)
+			progress(done, totalFiles, item.archiveName)
 		}
-		return nil
-	})
+	}
 
 	if closeErr := zw.Close(); err == nil {
 		err = closeErr
@@ -233,15 +247,23 @@ func archiveDirAsCBZ(dir string, progress func(done, total int, detail string)) 
 		err = closeErr
 	}
 	if err != nil {
+		_ = os.Remove(tmpZipPath)
+		rollbackImageRename(plans, len(plans), len(plans))
 		return err
 	}
-	if err := os.Rename(zipPath, cbzPath); err != nil {
+	if err := replacePath(tmpZipPath, cbzPath); err != nil {
+		_ = os.Remove(tmpZipPath)
+		rollbackImageRename(plans, len(plans), len(plans))
 		return err
 	}
 	if progress != nil {
 		progress(totalFiles, totalFiles, "删除原目录")
 	}
-	return os.RemoveAll(dir)
+	if err := os.RemoveAll(dir); err != nil {
+		rollbackImageRename(plans, len(plans), len(plans))
+		return err
+	}
+	return nil
 }
 
 func renameSiblingZipFiles(root string, progress func(done, total int, detail string)) (int, error) {
@@ -265,8 +287,7 @@ func renameSiblingZipFiles(root string, progress func(done, total int, detail st
 	for i, entry := range zipEntries {
 		oldPath := filepath.Join(root, entry.Name())
 		newPath := filepath.Join(root, strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))+".cbz")
-		_ = os.Remove(newPath)
-		if err := os.Rename(oldPath, newPath); err != nil {
+		if err := replacePath(oldPath, newPath); err != nil {
 			return renamed, err
 		}
 		renamed++
@@ -275,6 +296,299 @@ func renameSiblingZipFiles(root string, progress func(done, total int, detail st
 		}
 	}
 	return renamed, nil
+}
+
+func collectArchiveFiles(root string) ([]archiveFile, error) {
+	var files []archiveFile
+
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+
+		files = append(files, archiveFile{
+			sourcePath:  path,
+			archiveName: rel,
+			info:        info,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	sort.Slice(files, func(i, j int) bool {
+		return filepath.ToSlash(files[i].archiveName) < filepath.ToSlash(files[j].archiveName)
+	})
+	return files, nil
+}
+
+func renameImageFilesInTree(root string, progress func(done, total int, detail string)) error {
+	plans, err := collectImageRenamePlans(root)
+	if err != nil {
+		return err
+	}
+	return applyImageRenamePlans(plans, progress)
+}
+
+func applyImageRenamePlans(plans []imageRenamePlan, progress func(done, total int, detail string)) error {
+	if len(plans) == 0 {
+		return nil
+	}
+
+	if progress != nil {
+		progress(0, len(plans), "重命名图片文件")
+	}
+
+	renamedToTemp := 0
+	for i := range plans {
+		if err := replacePath(plans[i].oldPath, plans[i].tempPath); err != nil {
+			rollbackImageRename(plans, renamedToTemp, 0)
+			return err
+		}
+		renamedToTemp++
+		if progress != nil {
+			progress(renamedToTemp, len(plans), filepath.Base(plans[i].oldPath))
+		}
+	}
+
+	renamedToFinal := 0
+	for i := range plans {
+		if err := replacePath(plans[i].tempPath, plans[i].newPath); err != nil {
+			rollbackImageRename(plans, renamedToTemp, renamedToFinal)
+			return err
+		}
+		renamedToFinal++
+		if progress != nil {
+			progress(renamedToFinal, len(plans), filepath.Base(plans[i].newPath))
+		}
+	}
+
+	return nil
+}
+
+func collectImageRenamePlans(root string) ([]imageRenamePlan, error) {
+	var sources []imageSource
+
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || !isImageFile(d.Name()) {
+			return nil
+		}
+
+		base := filepath.Base(path)
+		sources = append(sources, imageSource{
+			path: path,
+			dir:  filepath.Dir(path),
+			base: base,
+			ext:  filepath.Ext(base),
+			stem: strings.TrimSuffix(base, filepath.Ext(base)),
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	sort.Slice(sources, func(i, j int) bool {
+		if sources[i].dir != sources[j].dir {
+			return sources[i].dir < sources[j].dir
+		}
+		if naturalLessString(sources[i].base, sources[j].base) {
+			return true
+		}
+		if naturalLessString(sources[j].base, sources[i].base) {
+			return false
+		}
+		return sources[i].path < sources[j].path
+	})
+
+	var plans []imageRenamePlan
+	for i := 0; i < len(sources); {
+		j := i + 1
+		for j < len(sources) && sources[j].dir == sources[i].dir {
+			j++
+		}
+		groupPlans, err := buildImagePlansForGroup(sources[i:j])
+		if err != nil {
+			return nil, err
+		}
+		plans = append(plans, groupPlans...)
+		i = j
+	}
+
+	sort.Slice(plans, func(i, j int) bool {
+		return filepath.ToSlash(plans[i].oldPath) < filepath.ToSlash(plans[j].oldPath)
+	})
+	for i := range plans {
+		plans[i].tempPath = uniqueTempPath(filepath.Dir(plans[i].oldPath), filepath.Base(plans[i].oldPath), i)
+	}
+	return plans, nil
+}
+
+func buildImagePlansForGroup(sources []imageSource) ([]imageRenamePlan, error) {
+	used := make(map[string]string)
+	var plans []imageRenamePlan
+	type unresolvedItem struct {
+		path string
+		dir  string
+		ext  string
+	}
+	var unresolved []unresolvedItem
+
+	for _, src := range sources {
+		digits := extractTrailingDigits(src.stem)
+		if digits != "" {
+			if len(digits) < 4 {
+				digits = strings.Repeat("0", 4-len(digits)) + digits
+			}
+			key := strings.ToLower(digits)
+			if prev, ok := used[key]; ok && !samePath(prev, src.path) {
+				unresolved = append(unresolved, unresolvedItem{path: src.path, dir: src.dir, ext: src.ext})
+				continue
+			}
+			used[key] = src.path
+			plans = append(plans, imageRenamePlan{
+				oldPath: src.path,
+				newPath: filepath.Join(src.dir, digits+src.ext),
+			})
+			continue
+		}
+		unresolved = append(unresolved, unresolvedItem{path: src.path, dir: src.dir, ext: src.ext})
+	}
+
+	next := 1
+	for _, item := range unresolved {
+		for {
+			target := fmt.Sprintf("%04d", next)
+			next++
+			key := strings.ToLower(target)
+			if prev, ok := used[key]; ok && !samePath(prev, item.path) {
+				continue
+			}
+			used[key] = item.path
+			plans = append(plans, imageRenamePlan{
+				oldPath: item.path,
+				newPath: filepath.Join(item.dir, target+item.ext),
+			})
+			break
+		}
+	}
+
+	return plans, nil
+}
+
+func rollbackImageRename(plans []imageRenamePlan, renamedToTemp, renamedToFinal int) {
+	for i := renamedToFinal - 1; i >= 0; i-- {
+		_ = replacePath(plans[i].newPath, plans[i].tempPath)
+	}
+	for i := renamedToTemp - 1; i >= 0; i-- {
+		_ = replacePath(plans[i].tempPath, plans[i].oldPath)
+	}
+}
+
+func uniqueTempPath(dir, base string, index int) string {
+	safeBase := strings.NewReplacer(string(os.PathSeparator), "_", ":", "_").Replace(base)
+	for attempt := 0; attempt < 100; attempt++ {
+		candidate := filepath.Join(dir, fmt.Sprintf(".__onekeycbz_tmp__%d_%d_%s", index, attempt, safeBase))
+		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+			return candidate
+		} else if err == nil {
+			continue
+		} else {
+			return candidate
+		}
+	}
+	return filepath.Join(dir, fmt.Sprintf(".__onekeycbz_tmp__%d_fallback", index))
+}
+
+func samePath(a, b string) bool {
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func extractTrailingDigits(s string) string {
+	end := len(s)
+	start := end
+	for start > 0 {
+		r := s[start-1]
+		if r < '0' || r > '9' {
+			break
+		}
+		start--
+	}
+	return s[start:end]
+}
+
+func naturalLessString(a, b string) bool {
+	ai, bi := 0, 0
+	for ai < len(a) && bi < len(b) {
+		ar := a[ai]
+		br := b[bi]
+		if isASCIIDigit(ar) && isASCIIDigit(br) {
+			astr, anext := nextDigitRun(a, ai)
+			bstr, bnext := nextDigitRun(b, bi)
+			astr = strings.TrimLeft(astr, "0")
+			bstr = strings.TrimLeft(bstr, "0")
+			if astr == "" {
+				astr = "0"
+			}
+			if bstr == "" {
+				bstr = "0"
+			}
+			if len(astr) != len(bstr) {
+				return len(astr) < len(bstr)
+			}
+			if astr != bstr {
+				return astr < bstr
+			}
+			ai = anext
+			bi = bnext
+			continue
+		}
+		la := strings.ToLower(string(ar))
+		lb := strings.ToLower(string(br))
+		if la != lb {
+			return la < lb
+		}
+		ai++
+		bi++
+	}
+	return len(a) < len(b)
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func nextDigitRun(s string, start int) (string, int) {
+	end := start
+	for end < len(s) && isASCIIDigit(s[end]) {
+		end++
+	}
+	return s[start:end], end
 }
 
 func addStoredFile(zw *zip.Writer, filePath, name string, info os.FileInfo) error {
