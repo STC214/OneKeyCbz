@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -102,6 +103,37 @@ func TestUniqueZipDirNameAvoidsReservedAndExistingNames(t *testing.T) {
 	if got != "chapter_2" {
 		t.Fatalf("uniqueZipDirName returned %q, want %q", got, "chapter_2")
 	}
+}
+
+func TestTruncateNameByRunesLimitsTo64Characters(t *testing.T) {
+	got := truncateNameByRunes(strings.Repeat("a", 65), 64)
+	if len(got) != 64 {
+		t.Fatalf("truncateNameByRunes returned %d bytes, want 64", len(got))
+	}
+	if strings.Count(got, "a") != 64 {
+		t.Fatalf("truncateNameByRunes returned %q, want 64 a characters", got)
+	}
+}
+
+func TestNormalizeCBZFileNamesTruncatesRecursiveFiles(t *testing.T) {
+	root := t.TempDir()
+	longName := strings.Repeat("a", 65) + ".cbz"
+	keepName := strings.Repeat("b", 64) + ".cbz"
+	nestedDir := filepath.Join(root, "nested")
+	mustWriteFile(t, filepath.Join(nestedDir, longName))
+	mustWriteFile(t, filepath.Join(root, keepName))
+
+	renamed, err := normalizeCBZFileNames(root, nil)
+	if err != nil {
+		t.Fatalf("normalizeCBZFileNames returned error: %v", err)
+	}
+	if renamed != 1 {
+		t.Fatalf("normalizeCBZFileNames renamed %d files, want 1", renamed)
+	}
+
+	assertFileExists(t, filepath.Join(nestedDir, strings.Repeat("a", 64)+".cbz"))
+	assertFileMissing(t, filepath.Join(nestedDir, longName))
+	assertFileExists(t, filepath.Join(root, keepName))
 }
 
 func TestRemoveArchivedDirAllowsMissingMarkedDir(t *testing.T) {

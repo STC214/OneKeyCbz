@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 type progressState struct {
@@ -317,6 +318,15 @@ func processWorkspace(root string, progress func(progressState)) (string, error)
 	if err != nil {
 		return "", err
 	}
+	truncatedFiles, err := normalizeCBZFileNames(root, func(current, total int, detail string) {
+		if progress != nil {
+			progress(progressState{Phase: "rename", Current: current, Total: total, Detail: detail})
+		}
+	})
+	if err != nil {
+		return "", err
+	}
+	renamedFiles += truncatedFiles
 
 	if archivedDirs == 0 && renamedFiles == 0 {
 		if progress != nil {
@@ -551,13 +561,50 @@ func renameSiblingZipFiles(root string, progress func(done, total int, detail st
 	renamed := 0
 	for i, entry := range zipEntries {
 		oldPath := filepath.Join(root, entry.Name())
-		newPath := filepath.Join(root, strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))+".cbz")
+		newPath := filepath.Join(root, cbzFileName(entry.Name()))
 		if err := replacePath(oldPath, newPath); err != nil {
 			return renamed, err
 		}
 		renamed++
 		if progress != nil {
 			progress(i+1, total, entry.Name())
+		}
+	}
+	return renamed, nil
+}
+
+func normalizeCBZFileNames(root string, progress func(done, total int, detail string)) (int, error) {
+	var cbzPaths []string
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if strings.ToLower(filepath.Ext(d.Name())) == ".cbz" {
+			cbzPaths = append(cbzPaths, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	total := len(cbzPaths)
+	renamed := 0
+	for i, oldPath := range cbzPaths {
+		newName := cbzFileName(filepath.Base(oldPath))
+		newPath := filepath.Join(filepath.Dir(oldPath), newName)
+		if samePath(oldPath, newPath) {
+			continue
+		}
+		if err := replacePath(oldPath, newPath); err != nil {
+			return renamed, err
+		}
+		renamed++
+		if progress != nil {
+			progress(i+1, total, filepath.Base(oldPath))
 		}
 	}
 	return renamed, nil
@@ -947,6 +994,32 @@ func uniqueTempPath(dir, base string, index int) string {
 
 func samePath(a, b string) bool {
 	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func cbzFileName(name string) string {
+	base := strings.TrimSuffix(name, filepath.Ext(name))
+	base = truncateNameByRunes(base, 64)
+	return base + ".cbz"
+}
+
+func truncateNameByRunes(name string, limit int) string {
+	if limit < 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(name) <= limit {
+		return name
+	}
+	var b strings.Builder
+	b.Grow(len(name))
+	count := 0
+	for _, r := range name {
+		if count >= limit {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
 }
 
 func extractTrailingDigits(s string) string {
