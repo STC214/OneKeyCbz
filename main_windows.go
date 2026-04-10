@@ -386,7 +386,7 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 			if ui.running {
 				ui.animTick++
 				ui.mu.Unlock()
-				invalidate(hwnd)
+				invalidateProgress(hwnd)
 				return 0
 			}
 			ui.mu.Unlock()
@@ -460,7 +460,7 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 		return 0
 	case WM_APP_PROGRESS:
 		updateTitle()
-		invalidate(hwnd)
+		invalidateProgress(hwnd)
 		return 0
 	case WM_APP_DONE:
 		ui.mu.Lock()
@@ -1089,7 +1089,14 @@ func getClientRect(hwnd syscall.Handle) RECT {
 }
 
 func invalidate(hwnd syscall.Handle) {
-	procInvalidateRect.Call(uintptr(hwnd), 0, 1)
+	procInvalidateRect.Call(uintptr(hwnd), 0, 0)
+}
+
+func invalidateProgress(hwnd syscall.Handle) {
+	ui.mu.Lock()
+	rc := ui.progressRect
+	ui.mu.Unlock()
+	procInvalidateRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rc)), 0)
 }
 
 func setWindowText(hwnd syscall.Handle, text string) error {

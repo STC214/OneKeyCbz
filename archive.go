@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -30,6 +31,12 @@ type imageRenamePlan struct {
 	newPath  string
 }
 
+type dirRenamePlan struct {
+	oldPath  string
+	tempPath string
+	newPath  string
+}
+
 type imageSource struct {
 	path string
 	dir  string
@@ -38,7 +45,136 @@ type imageSource struct {
 	stem string
 }
 
+type archiveTracker struct {
+	archivedDirs map[string]struct{}
+}
+
+type retryLaterError struct {
+	detail string
+}
+
+func (e retryLaterError) Error() string {
+	if e.detail == "" {
+		return "retry later"
+	}
+	return e.detail
+}
+
+func newRetryLaterError(detail string, err error) error {
+	if detail == "" {
+		detail = err.Error()
+	}
+	if err != nil {
+		return retryLaterError{detail: detail + ": " + err.Error()}
+	}
+	return retryLaterError{detail: detail}
+}
+
+func markArchivedDir(tracker *archiveTracker, dir string) {
+	if tracker == nil {
+		return
+	}
+	if tracker.archivedDirs == nil {
+		tracker.archivedDirs = make(map[string]struct{})
+	}
+	tracker.archivedDirs[filepath.Clean(dir)] = struct{}{}
+}
+
+func removeArchivedDir(tracker *archiveTracker, dir string) error {
+	if tracker != nil {
+		if _, ok := tracker.archivedDirs[filepath.Clean(dir)]; ok {
+			return forceRemoveAll(dir)
+		}
+	}
+	return os.RemoveAll(dir)
+}
+
+func forceRemoveAll(root string) error {
+	if err := os.RemoveAll(root); err == nil {
+		return nil
+	}
+
+	if _, err := os.Lstat(root); os.IsNotExist(err) {
+		return nil
+	}
+
+	var paths []string
+	if err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		paths = append(paths, path)
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	sort.Slice(paths, func(i, j int) bool {
+		di := strings.Count(filepath.Clean(paths[i]), string(os.PathSeparator))
+		dj := strings.Count(filepath.Clean(paths[j]), string(os.PathSeparator))
+		if di == dj {
+			return paths[i] > paths[j]
+		}
+		return di > dj
+	})
+
+	for _, path := range paths {
+		_ = os.Chmod(path, 0o777)
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			continue
+		}
+	}
+
+	if err := os.Remove(root); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func removeEmptySubdirs(root string) error {
+	var dirs []string
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && path != root {
+			dirs = append(dirs, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	sort.Slice(dirs, func(i, j int) bool {
+		di := strings.Count(filepath.Clean(dirs[i]), string(os.PathSeparator))
+		dj := strings.Count(filepath.Clean(dirs[j]), string(os.PathSeparator))
+		if di == dj {
+			return dirs[i] < dirs[j]
+		}
+		return di > dj
+	})
+
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) || isRetryableArchiveFileError(err) {
+				continue
+			}
+			return err
+		}
+		if len(entries) == 0 {
+			_ = os.Remove(dir)
+		}
+	}
+
+	return nil
+}
+
 func processWorkspace(root string, progress func(progressState)) (string, error) {
+	tracker := &archiveTracker{
+		archivedDirs: make(map[string]struct{}),
+	}
 	if progress != nil {
 		progress(progressState{Phase: "prepare", Detail: "准备开始"})
 	}
@@ -67,10 +203,17 @@ func processWorkspace(root string, progress func(progressState)) (string, error)
 	}
 
 	infos := make([]targetInfo, 0, len(targets))
+	pendingInfos := make([]targetInfo, 0)
+	pendingTargets := make([]string, 0)
 	totalFiles := 0
 	for _, dir := range targets {
 		n, err := countRegularFiles(dir)
 		if err != nil {
+			var retryErr retryLaterError
+			if errors.As(err, &retryErr) {
+				pendingTargets = append(pendingTargets, dir)
+				continue
+			}
 			return "", err
 		}
 		if n > 0 {
@@ -85,11 +228,16 @@ func processWorkspace(root string, progress func(progressState)) (string, error)
 		}
 		done := 0
 		for _, item := range infos {
-			if err := archiveDirAsCBZ(item.path, func(current, total int, detail string) {
+			if err := archiveDirAsCBZ(tracker, item.path, func(current, total int, detail string) {
 				if progress != nil {
 					progress(progressState{Phase: "archive", Current: done + current, Total: totalFiles, Detail: detail})
 				}
 			}); err != nil {
+				var retryErr retryLaterError
+				if errors.As(err, &retryErr) {
+					pendingInfos = append(pendingInfos, item)
+					continue
+				}
 				return "", err
 			}
 			done += item.files
@@ -101,6 +249,61 @@ func processWorkspace(root string, progress func(progressState)) (string, error)
 		}
 	} else if progress != nil {
 		progress(progressState{Phase: "archive", Current: 0, Total: 0, Detail: "没有需要压缩的目录"})
+	}
+
+	if len(pendingTargets) > 0 {
+		for _, dir := range pendingTargets {
+			n, err := countRegularFiles(dir)
+			if err != nil {
+				var retryErr retryLaterError
+				if errors.As(err, &retryErr) {
+					continue
+				}
+				return "", err
+			}
+			if n > 0 {
+				pendingInfos = append(pendingInfos, targetInfo{path: dir, files: n})
+				totalFiles += n
+			}
+		}
+	}
+
+	if len(pendingInfos) > 0 {
+		if err := removeEmptySubdirs(root); err != nil {
+			return "", err
+		}
+	}
+
+	if len(pendingInfos) > 0 {
+		if progress != nil {
+			progress(progressState{Phase: "archive", Current: 0, Total: totalFiles, Detail: "重试占用目录"})
+		}
+		retryTotal := len(pendingInfos)
+		retryDone := 0
+		remaining := make([]targetInfo, 0)
+		for _, item := range pendingInfos {
+			if err := archiveDirAsCBZ(tracker, item.path, func(current, total int, detail string) {
+				if progress != nil {
+					progress(progressState{Phase: "archive", Current: retryDone + current, Total: retryTotal, Detail: detail})
+				}
+			}); err != nil {
+				var retryErr retryLaterError
+				if errors.As(err, &retryErr) {
+					remaining = append(remaining, item)
+					continue
+				}
+				return "", err
+			}
+			retryDone++
+			archivedDirs++
+			archivedFiles += item.files
+			if progress != nil {
+				progress(progressState{Phase: "archive", Current: retryDone, Total: retryTotal, Detail: filepath.Base(item.path) + " 已完成"})
+			}
+		}
+		if len(remaining) > 0 && progress != nil {
+			progress(progressState{Phase: "done", Current: 1, Total: 1, Detail: fmt.Sprintf("已跳过 %d 个仍被占用的目录", len(remaining))})
+		}
 	}
 
 	if progress != nil {
@@ -178,6 +381,9 @@ func countRegularFiles(dir string) (int, error) {
 	n := 0
 	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
+			if isRetryableArchiveFileError(err) {
+				return newRetryLaterError(path, err)
+			}
 			return err
 		}
 		if d.IsDir() {
@@ -185,6 +391,9 @@ func countRegularFiles(dir string) (int, error) {
 		}
 		info, err := d.Info()
 		if err != nil {
+			if isRetryableArchiveFileError(err) {
+				return newRetryLaterError(path, err)
+			}
 			return err
 		}
 		if info.Mode().IsRegular() {
@@ -195,7 +404,7 @@ func countRegularFiles(dir string) (int, error) {
 	return n, err
 }
 
-func archiveDirAsCBZ(dir string, progress func(done, total int, detail string)) error {
+func archiveDirAsCBZ(tracker *archiveTracker, dir string, progress func(done, total int, detail string)) error {
 	parent := filepath.Dir(dir)
 	base := filepath.Base(dir)
 	tmpZipPath := filepath.Join(parent, base+".zip.tmp")
@@ -211,14 +420,27 @@ func archiveDirAsCBZ(dir string, progress func(done, total int, detail string)) 
 		return err
 	}
 
+	dirPlans, err := collectDirRenamePlans(dir)
+	if err != nil {
+		rollbackImageRename(plans, len(plans), len(plans))
+		return err
+	}
+	if err := applyDirRenamePlans(dirPlans, progress); err != nil {
+		rollbackDirectoryRename(dirPlans, len(dirPlans), len(dirPlans))
+		rollbackImageRename(plans, len(plans), len(plans))
+		return err
+	}
+
 	files, err := collectArchiveFiles(dir)
 	if err != nil {
+		rollbackDirectoryRename(dirPlans, len(dirPlans), len(dirPlans))
 		rollbackImageRename(plans, len(plans), len(plans))
 		return err
 	}
 
 	file, err := os.Create(tmpZipPath)
 	if err != nil {
+		rollbackDirectoryRename(dirPlans, len(dirPlans), len(dirPlans))
 		rollbackImageRename(plans, len(plans), len(plans))
 		return err
 	}
@@ -226,17 +448,56 @@ func archiveDirAsCBZ(dir string, progress func(done, total int, detail string)) 
 
 	done := 0
 	totalFiles := len(files)
+	pending := make([]archiveFile, 0)
 	for _, item := range files {
 		if err := addStoredFile(zw, item.sourcePath, item.archiveName, item.info); err != nil {
+			if isRetryableArchiveFileError(err) {
+				pending = append(pending, item)
+				continue
+			}
 			_ = zw.Close()
 			_ = file.Close()
 			_ = os.Remove(tmpZipPath)
+			rollbackDirectoryRename(dirPlans, len(dirPlans), len(dirPlans))
 			rollbackImageRename(plans, len(plans), len(plans))
 			return err
 		}
 		done++
 		if progress != nil {
 			progress(done, totalFiles, item.archiveName)
+		}
+	}
+
+	if len(pending) > 0 {
+		if progress != nil {
+			progress(done, totalFiles, "重试被占用文件")
+		}
+		retryPending := pending[:0]
+		for _, item := range pending {
+			if err := addStoredFile(zw, item.sourcePath, item.archiveName, item.info); err != nil {
+				if isRetryableArchiveFileError(err) {
+					retryPending = append(retryPending, item)
+					continue
+				}
+				_ = zw.Close()
+				_ = file.Close()
+				_ = os.Remove(tmpZipPath)
+				rollbackDirectoryRename(dirPlans, len(dirPlans), len(dirPlans))
+				rollbackImageRename(plans, len(plans), len(plans))
+				return err
+			}
+			done++
+			if progress != nil {
+				progress(done, totalFiles, item.archiveName)
+			}
+		}
+		if len(retryPending) > 0 {
+			_ = zw.Close()
+			_ = file.Close()
+			_ = os.Remove(tmpZipPath)
+			rollbackDirectoryRename(dirPlans, len(dirPlans), len(dirPlans))
+			rollbackImageRename(plans, len(plans), len(plans))
+			return retryLaterError{detail: fmt.Sprintf("文件仍被占用：%s", retryPending[0].archiveName)}
 		}
 	}
 
@@ -248,18 +509,22 @@ func archiveDirAsCBZ(dir string, progress func(done, total int, detail string)) 
 	}
 	if err != nil {
 		_ = os.Remove(tmpZipPath)
+		rollbackDirectoryRename(dirPlans, len(dirPlans), len(dirPlans))
 		rollbackImageRename(plans, len(plans), len(plans))
 		return err
 	}
 	if err := replacePath(tmpZipPath, cbzPath); err != nil {
 		_ = os.Remove(tmpZipPath)
+		rollbackDirectoryRename(dirPlans, len(dirPlans), len(dirPlans))
 		rollbackImageRename(plans, len(plans), len(plans))
 		return err
 	}
 	if progress != nil {
 		progress(totalFiles, totalFiles, "删除原目录")
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	markArchivedDir(tracker, dir)
+	if err := removeArchivedDir(tracker, dir); err != nil {
+		rollbackDirectoryRename(dirPlans, len(dirPlans), len(dirPlans))
 		rollbackImageRename(plans, len(plans), len(plans))
 		return err
 	}
@@ -298,11 +563,108 @@ func renameSiblingZipFiles(root string, progress func(done, total int, detail st
 	return renamed, nil
 }
 
+func collectDirRenamePlans(root string) ([]dirRenamePlan, error) {
+	var dirs []string
+
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && path != root {
+			dirs = append(dirs, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	sort.Slice(dirs, func(i, j int) bool {
+		di := strings.Count(filepath.Clean(dirs[i]), string(os.PathSeparator))
+		dj := strings.Count(filepath.Clean(dirs[j]), string(os.PathSeparator))
+		if di == dj {
+			return dirs[i] < dirs[j]
+		}
+		return di > dj
+	})
+
+	reserved := make(map[string]map[string]struct{})
+	plans := make([]dirRenamePlan, 0, len(dirs))
+	for i, oldPath := range dirs {
+		parent := filepath.Dir(oldPath)
+		base := filepath.Base(oldPath)
+		newBase := sanitizeZipDirName(base)
+		if newBase == base {
+			continue
+		}
+		newBase = uniqueZipDirName(parent, oldPath, newBase, reserved)
+		newPath := filepath.Join(parent, newBase)
+		if samePath(oldPath, newPath) {
+			continue
+		}
+		plans = append(plans, dirRenamePlan{
+			oldPath:  oldPath,
+			tempPath: uniqueTempPath(parent, base, i),
+			newPath:  newPath,
+		})
+	}
+
+	return plans, nil
+}
+
+func applyDirRenamePlans(plans []dirRenamePlan, progress func(done, total int, detail string)) error {
+	if len(plans) == 0 {
+		return nil
+	}
+
+	if progress != nil {
+		progress(0, len(plans), "閲嶅懡鍚嶇洰褰?")
+	}
+
+	renamedToTemp := 0
+	for i := range plans {
+		if err := replacePath(plans[i].oldPath, plans[i].tempPath); err != nil {
+			rollbackDirectoryRename(plans, renamedToTemp, 0)
+			return err
+		}
+		renamedToTemp++
+		if progress != nil {
+			progress(renamedToTemp, len(plans), filepath.Base(plans[i].oldPath))
+		}
+	}
+
+	renamedToFinal := 0
+	for i := range plans {
+		if err := replacePath(plans[i].tempPath, plans[i].newPath); err != nil {
+			rollbackDirectoryRename(plans, renamedToTemp, renamedToFinal)
+			return err
+		}
+		renamedToFinal++
+		if progress != nil {
+			progress(renamedToFinal, len(plans), filepath.Base(plans[i].newPath))
+		}
+	}
+
+	return nil
+}
+
+func rollbackDirectoryRename(plans []dirRenamePlan, renamedToTemp, renamedToFinal int) {
+	for i := renamedToFinal - 1; i >= 0; i-- {
+		_ = replacePath(plans[i].newPath, plans[i].tempPath)
+	}
+	for i := renamedToTemp - 1; i >= 0; i-- {
+		_ = replacePath(plans[i].tempPath, plans[i].oldPath)
+	}
+}
+
 func collectArchiveFiles(root string) ([]archiveFile, error) {
 	var files []archiveFile
 
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
+			if isRetryableArchiveFileError(err) {
+				return newRetryLaterError(path, err)
+			}
 			return err
 		}
 		if d.IsDir() {
@@ -310,6 +672,9 @@ func collectArchiveFiles(root string) ([]archiveFile, error) {
 		}
 		info, err := d.Info()
 		if err != nil {
+			if isRetryableArchiveFileError(err) {
+				return newRetryLaterError(path, err)
+			}
 			return err
 		}
 		if !info.Mode().IsRegular() {
@@ -510,6 +875,61 @@ func rollbackImageRename(plans []imageRenamePlan, renamedToTemp, renamedToFinal 
 	}
 }
 
+func sanitizeZipDirName(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		if isZipUnsupportedDirRune(r) {
+			b.WriteByte('_')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	result := b.String()
+	if result == "" {
+		return "_"
+	}
+	return result
+}
+
+func isZipUnsupportedDirRune(r rune) bool {
+	switch r {
+	case '<', '>', ':', '"', '/', '\\', '|', '?', '*':
+		return true
+	}
+	return r < 32 || r == 127
+}
+
+func uniqueZipDirName(parent, oldPath, base string, reserved map[string]map[string]struct{}) string {
+	for attempt := 0; ; attempt++ {
+		candidate := base
+		if attempt > 0 {
+			candidate = fmt.Sprintf("%s_%d", base, attempt)
+		}
+		if reserved != nil {
+			if reserved[parent] == nil {
+				reserved[parent] = make(map[string]struct{})
+			}
+			if _, exists := reserved[parent][candidate]; exists {
+				continue
+			}
+		}
+		candidatePath := filepath.Join(parent, candidate)
+		if samePath(candidatePath, oldPath) {
+			if reserved != nil {
+				reserved[parent][candidate] = struct{}{}
+			}
+			return candidate
+		}
+		if _, err := os.Stat(candidatePath); os.IsNotExist(err) {
+			if reserved != nil {
+				reserved[parent][candidate] = struct{}{}
+			}
+			return candidate
+		}
+	}
+}
+
 func uniqueTempPath(dir, base string, index int) string {
 	safeBase := strings.NewReplacer(string(os.PathSeparator), "_", ":", "_").Replace(base)
 	for attempt := 0; attempt < 100; attempt++ {
@@ -622,6 +1042,25 @@ func addStoredFile(zw *zip.Writer, filePath, name string, info os.FileInfo) erro
 	}
 	_, err = io.Copy(w, file)
 	return err
+}
+
+func isRetryableArchiveFileError(err error) bool {
+	if err == nil {
+		return false
+	}
+	for current := err; current != nil; current = errors.Unwrap(current) {
+		msg := strings.ToLower(current.Error())
+		if strings.Contains(msg, "being used by another process") ||
+			strings.Contains(msg, "the process cannot access the file because it is being used by another process") ||
+			strings.Contains(msg, "used by another process") ||
+			strings.Contains(msg, "cannot find the file specified") ||
+			strings.Contains(msg, "the system cannot find the file specified") ||
+			strings.Contains(msg, "file not found") ||
+			strings.Contains(msg, "path not found") {
+			return true
+		}
+	}
+	return false
 }
 
 func isImageFile(name string) bool {

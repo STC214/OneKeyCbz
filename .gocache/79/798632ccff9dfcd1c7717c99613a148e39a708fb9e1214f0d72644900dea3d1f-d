@@ -1,0 +1,5 @@
+./app.go
+./archive.go
+./config.go
+./main_windows.go
+./replace_path_windows.go
